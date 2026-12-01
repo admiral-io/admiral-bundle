@@ -1,41 +1,40 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# golangci-lint wrapper script
-# Ensures consistent lint behavior across development and CI environments.
+# Runs golangci-lint GOLANGCI_LINT_VERSION, built by the Go this module selects
+# (go.mod's toolchain line included) and kept in this repository's build/bin
+# under a name carrying both versions. A binary built with an older Go panics
+# with "file requires newer Go version", and one shared binary in GOPATH/bin
+# gets rebuilt every time a session moves between repositories on different
+# Go patch releases. Keep GOLANGCI_LINT_VERSION in lockstep with
+# .github/workflows/ci.yaml.
 #
-# Checks the VERSION, not merely the presence, of the binary. Checking presence
-# alone means a different version already on PATH silently wins -- which is how
-# CI can fail a lint that passed locally, on a rule the older binary does not
-# have. Keep GOLANGCI_LINT_VERSION in lockstep with .github/workflows/ci.yaml.
-#
-# It also checks the Go release the binary was BUILT with against the local
-# toolchain. A golangci-lint built with an older Go panics with "file requires
-# newer Go version" when the toolchain moves on, even when its own version is
-# right, so that case reinstalls too. The whole version, patch included, since
-# a patch release can be the one that moves past it.
-#
-# Neither check helps when golangci-lint itself is too old for the toolchain:
-# Go 1.27.2 writes export data v2.13.2's x/tools cannot read, which fails
-# every package with a typecheck error however it was built. That is fixed
-# only by a newer GOLANGCI_LINT_VERSION.
+# golangci-lint refuses to start while another run holds its lock in the temp
+# directory, shared by every repository, so `run` waits for the lock instead.
 
 GOLANGCI_LINT_VERSION="v2.15.0"
 
-want="${GOLANGCI_LINT_VERSION#v}"
-want_go="$(go env GOVERSION | sed -n 's/^go\([0-9.]*\).*/\1/p')"
-have=""
-have_go=""
-if command -v golangci-lint &> /dev/null; then
-    have="$(golangci-lint --version 2>/dev/null | sed -n 's/.*version \([0-9][^ ]*\).*/\1/p')"
-    have_go="$(golangci-lint --version 2>/dev/null | sed -n 's/.*built with go\([0-9.]*\).*/\1/p')"
-fi
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+go_version="$(go env GOVERSION)"
+bin_dir="${root}/build/bin"
+bin="${bin_dir}/golangci-lint-${GOLANGCI_LINT_VERSION}-${go_version}"
 
-if [[ "${have}" != "${want}" || "${have_go}" != "${want_go}" ]]; then
-    echo "Installing golangci-lint ${GOLANGCI_LINT_VERSION} with go${want_go} (found: ${have:-none}, built with go${have_go:-?})..." >&2
-    GOBIN="$(go env GOPATH)/bin" go install \
+if [[ ! -x "${bin}" ]]; then
+    echo "Installing golangci-lint ${GOLANGCI_LINT_VERSION} with ${go_version} into build/bin..." >&2
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "${tmp}"' EXIT
+    GOBIN="${tmp}" GOTOOLCHAIN="${go_version}" go install \
         "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${GOLANGCI_LINT_VERSION}"
-    exec "$(go env GOPATH)/bin/golangci-lint" "$@"
+    mkdir -p "${bin_dir}"
+    rm -f "${bin_dir}"/golangci-lint-v*
+    mv "${tmp}/golangci-lint" "${bin}"
+    rm -rf "${tmp}"
+    trap - EXIT
 fi
 
-golangci-lint "$@"
+if [[ "${1:-}" == run ]]; then
+    shift
+    set -- run --allow-serial-runners "$@"
+fi
+
+exec "${bin}" "$@"
